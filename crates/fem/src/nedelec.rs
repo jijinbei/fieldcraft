@@ -50,9 +50,13 @@
 //! module's author). Curved (quadratic-geometry) tetrahedra through the covariant Piola map are
 //! not here yet.
 
-use crate::dense::{Matrix, inverse3};
+use num_complex::Complex64;
+
+use crate::dense::{ComplexMatrix, Matrix, inverse3};
 use crate::dof::{DofKind, DofLayout, DofSet, Entity, LayoutBuilder};
 use crate::frame::{Vec3, add, cross, dot, scale};
+use crate::pml::Tensor;
+use crate::quadrature::Rule;
 use crate::{Error, Result};
 
 /// Barycentric coordinates λ₀..λ₃ of a point of a tetrahedron (they sum to 1).
@@ -485,6 +489,55 @@ impl EdgeTet {
         gram(&self.basis, eps, self.volume)
     }
 
+    /// [`EdgeTet::curl_curl`] with a complex diagonal ν, such as a box's perfectly matched layer
+    /// (1/μᵣ)Λ⁻¹ ([`crate::pml::box_tensor`]): the integral is linear in ν, so it is the matrix of
+    /// ν's real part plus j times that of its imaginary part, each exact. Refused when an entry
+    /// is not finite.
+    pub fn curl_curl_complex(&self, nu: [Complex64; 3]) -> Result<ComplexMatrix> {
+        complex_gram(&self.curls, nu, self.volume)
+    }
+
+    /// [`EdgeTet::mass`] with a complex diagonal ε, such as εᵣΛ.
+    pub fn mass_complex(&self, eps: [Complex64; 3]) -> Result<ComplexMatrix> {
+        complex_gram(&self.basis, eps, self.volume)
+    }
+
+    /// ∫ curl Nᵢ · ν(x) curl Nⱼ dV and ∫ Nᵢ · ε(x) Nⱼ dV with tensors that vary over the element,
+    /// such as a spherical perfectly matched layer's (1/μᵣ)Λ⁻¹ and εᵣΛ ([`crate::pml::Shell`]),
+    /// whose axes turn with r̂. Integrated with the conical rule of `order` + 2 points per
+    /// direction, exact to degree 2·`order` + 1 (`crate::quadrature`): for the products of the
+    /// basis (degree 2·`order`) with a tensor constant or linear over the element, so the
+    /// quadrature error is that of the tensor's curvature alone. `tensors` gives (ν, ε) at a
+    /// point. Refused when an entry is not finite.
+    pub fn weighted(&self, mut tensors: impl FnMut(Vec3) -> Result<(Tensor, Tensor)>) -> Result<(ComplexMatrix, ComplexMatrix)> {
+        let n = self.basis.len();
+        let points = match self.order {
+            Order::One => 3,
+            Order::Two => 4,
+        };
+        let zero = Complex64::new(0.0, 0.0);
+        let (mut k, mut m) = (vec![zero; n * n], vec![zero; n * n]);
+        let apply = |t: &Tensor, v: Vec3| -> [Complex64; 3] { std::array::from_fn(|i| t[i][0] * v[0] + t[i][1] * v[1] + t[i][2] * v[2]) };
+        let dotc = |a: [Complex64; 3], b: Vec3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        for p in Rule::TetConical(points).points() {
+            let l = [1.0 - p.xi[0] - p.xi[1] - p.xi[2], p.xi[0], p.xi[1], p.xi[2]];
+            let w = 6.0 * self.volume * p.weight;
+            let (nu, eps) = tensors(self.point(l))?;
+            let (v, c) = (self.values(l), self.curl_values(l));
+            let (nc, ev): (Vec<[Complex64; 3]>, Vec<[Complex64; 3]>) = c.iter().zip(&v).map(|(c, v)| (apply(&nu, *c), apply(&eps, *v))).unzip();
+            for i in 0..n {
+                for j in i..n {
+                    let (Some(ci), Some(vi), Some(cj), Some(vj)) = (nc.get(i), ev.get(i), c.get(j), v.get(j)) else { continue };
+                    if let (Some(kij), Some(mij)) = (k.get_mut(i * n + j), m.get_mut(i * n + j)) {
+                        *kij += w * dotc(*ci, *cj);
+                        *mij += w * dotc(*vi, *vj);
+                    }
+                }
+            }
+        }
+        Ok((mirrored(n, k)?, mirrored(n, m)?))
+    }
+
     /// The basis functions at barycentric coordinates `l`.
     pub fn values(&self, l: Barycentric) -> Vec<Vec3> {
         self.basis.iter().map(|p| p.eval(l)).collect()
@@ -526,6 +579,32 @@ fn gram(p: &[Poly], w: Vec3, volume: f64) -> Result<Matrix> {
         i * n - i * i.saturating_sub(1) / 2 + (j - i)
     };
     Ok(Matrix { n, data: (0..n * n).map(|k| upper.get(at(k / n, k % n)).copied().unwrap_or(0.0)).collect() })
+}
+
+/// [`gram`] of a complex diagonal weight: the real and the imaginary weight's matrices.
+fn complex_gram(p: &[Poly], w: [Complex64; 3], volume: f64) -> Result<ComplexMatrix> {
+    let (re, im) = (gram(p, w.map(|x| x.re), volume)?, gram(p, w.map(|x| x.im), volume)?);
+    Ok(ComplexMatrix { n: re.n, data: re.data.iter().zip(&im.data).map(|(a, b)| Complex64::new(*a, *b)).collect() })
+}
+
+/// The upper triangle of `data` (row-major, `n` × `n`) mirrored below it, refused when an entry
+/// is not finite. The tensors are symmetric, so the matrices are (complex) symmetric.
+fn mirrored(n: usize, mut data: Vec<Complex64>) -> Result<ComplexMatrix> {
+    for i in 0..n {
+        for j in 0..i {
+            if let Some(v) = data.get(j * n + i).copied()
+                && let Some(x) = data.get_mut(i * n + j)
+            {
+                *x = v;
+            }
+        }
+    }
+    if !data.iter().all(|v| v.re.is_finite() && v.im.is_finite()) {
+        return Err(Error::Degenerate(
+            "an element's matrix is not finite: its tetrahedron is too small or too thin, or its material too large, for it to be represented".into(),
+        ));
+    }
+    Ok(ComplexMatrix { n, data })
 }
 
 #[cfg(test)]
@@ -983,5 +1062,81 @@ mod tests {
         declare(&mut b, tets[0], Order::One).unwrap();
         b.edge([2, 8], DofSet::TEMPERATURE);
         assert_eq!(slots(&b.build(), tets[0], Order::One).map(|s| s.len()), Some(6));
+    }
+
+    fn c(re: f64, im: f64) -> Complex64 {
+        Complex64::new(re, im)
+    }
+
+    #[test]
+    fn a_complex_diagonal_weight_is_its_real_and_imaginary_matrices() {
+        for order in [Order::One, Order::Two] {
+            let e = EdgeTet::new(order, tet()).unwrap();
+            let w = [c(1.5, -0.3), c(0.7, 2.0), c(-0.4, 0.9)];
+            let (k, m) = (e.curl_curl_complex(w).unwrap(), e.mass_complex(w).unwrap());
+            let re = |x: [Complex64; 3]| x.map(|v| v.re);
+            let im = |x: [Complex64; 3]| x.map(|v| v.im);
+            for (complex, real, imaginary) in
+                [(&k, e.curl_curl(re(w)).unwrap(), e.curl_curl(im(w)).unwrap()), (&m, e.mass(re(w)).unwrap(), e.mass(im(w)).unwrap())]
+            {
+                assert!(complex.data.iter().zip(real.data.iter().zip(&imaginary.data)).all(|(z, (a, b))| z.re == *a && z.im == *b));
+            }
+            // A real weight has no imaginary part.
+            assert!(e.mass_complex([c(2.0, 0.0); 3]).unwrap().data.iter().all(|z| z.im == 0.0));
+        }
+    }
+
+    #[test]
+    fn a_constant_tensor_integrated_point_by_point_is_the_exact_matrix() {
+        // The rule is exact for the basis' products with a constant tensor, so the point-by-point
+        // matrices equal the exact ones to rounding, at both orders: a sum over at most 4³ = 64
+        // points, each product rounded, so within 64 ε of the largest entry.
+        let nu = [c(0.8, -0.1), c(1.2, 0.4), c(0.5, -0.6)];
+        let eps = [c(2.0, -0.5), c(1.0, 0.0), c(3.0, 1.0)];
+        for order in [Order::One, Order::Two] {
+            let e = EdgeTet::new(order, tet()).unwrap();
+            let (k, m) = e.weighted(|_| Ok((crate::pml::diagonal(nu), crate::pml::diagonal(eps)))).unwrap();
+            for (got, exact) in [(k, e.curl_curl_complex(nu).unwrap()), (m, e.mass_complex(eps).unwrap())] {
+                let scale = exact.data.iter().fold(0.0f64, |a, z| a.max(z.norm()));
+                let worst = got.data.iter().zip(&exact.data).fold(0.0f64, |a, (x, y)| a.max((x - y).norm()));
+                assert!(worst <= 64.0 * f64::EPSILON * scale, "{order:?}: {worst} of {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_linear_tensor_is_integrated_exactly_too() {
+        // ε(x) = (1 + x)·I is linear over the element: the products are of degree 2·order + 1,
+        // within the rule's degree, so the rule is exact: check against the conical rule of 4 points per
+        // direction (degree 5, exact for order 2 too), to 64 ε as above.
+        let tet = tet();
+        for order in [Order::One, Order::Two] {
+            let e = EdgeTet::new(order, tet).unwrap();
+            let linear = |p: Vec3| -> Result<(Tensor, Tensor)> { Ok((crate::pml::IDENTITY, crate::pml::diagonal([c(1.0 + p[0], 0.0); 3]))) };
+            let (_, m) = e.weighted(linear).unwrap();
+            let n = m.n;
+            let mut fine = vec![0.0; n * n];
+            for (l, w) in rule(&e, 4) {
+                let x = e.point(l)[0];
+                let v = e.values(l);
+                for i in 0..n {
+                    for j in 0..n {
+                        fine[i * n + j] += w * (1.0 + x) * dot(v[i], v[j]);
+                    }
+                }
+            }
+            let scale = fine.iter().fold(0.0f64, |a, x| a.max(x.abs()));
+            let worst = m.data.iter().zip(&fine).fold(0.0f64, |a, (z, f)| a.max((z.re - f).abs().max(z.im.abs())));
+            assert!(worst <= 64.0 * f64::EPSILON * scale, "{order:?}: {worst} of {scale}");
+        }
+    }
+
+    #[test]
+    fn a_tensor_that_is_not_finite_is_refused() {
+        let e = EdgeTet::new(Order::One, tet()).unwrap();
+        assert!(e.curl_curl_complex([c(1.0, f64::MAX); 3]).is_err());
+        assert!(e.weighted(|_| Ok((crate::pml::diagonal([c(f64::NAN, 0.0); 3]), crate::pml::IDENTITY))).is_err());
+        // An error from the tensor is passed on.
+        assert!(e.weighted(|_| Err(Error::Invalid("no wavenumber".into()))).is_err());
     }
 }
