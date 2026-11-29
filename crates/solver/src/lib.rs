@@ -39,6 +39,7 @@ pub mod heat;
 pub mod ldlt;
 pub mod nonlinear;
 pub mod ordering;
+pub mod radiation;
 pub mod scalar;
 pub mod sparse;
 pub mod system;
