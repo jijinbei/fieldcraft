@@ -15,6 +15,8 @@
 //! phasors there), so whatever fills it (a finite element solution on a box between the bodies
 //! and a perfectly matched layer, or a closed form) chooses its own quadrature. The sums run over
 //! the samples in their order, so the same samples give the same numbers bit for bit.
+//! [`box_surface`] lays out a box's quadrature and [`sample_fields`] fills it from an edge
+//! element solution, E = Σ cᵢ Nᵢ and H = j ν curl E / (ωμ₀) (Faraday's law), element by element.
 //!
 //! Adapted from EMCraft's `radiation` modules (MIT OR Apache-2.0, by this module's author;
 //! ATTRIBUTION.md).
@@ -22,6 +24,9 @@
 use std::f64::consts::PI;
 
 use fieldcraft_fem::frame::{Vec3, dot, sub, unit};
+use fieldcraft_fem::locate::bounds;
+use fieldcraft_fem::nedelec::{Barycentric, EdgeTet};
+use fieldcraft_model::ElementKind;
 use num_complex::Complex64;
 
 use crate::cavity::{SPEED_OF_LIGHT, VACUUM_PERMEABILITY};
@@ -216,37 +221,157 @@ impl FarField {
     }
 }
 
+/// E and H at barycentric coordinates `l` of the edge element `tet` whose functions carry
+/// `coefficients` (its local unknowns, [`fieldcraft_fem::nedelec::Order::role`]) at `frequency`
+/// (Hz), in a material of `nu` (1/μᵣ, diagonal in the global axes): E = Σ cᵢ Nᵢ and, by
+/// Faraday's law, H = j ν curl E / (ωμ₀). Refuses a coefficient count that is not the element's,
+/// a frequency that is not positive and finite, and fields that are not finite.
+pub fn edge_fields(tet: &EdgeTet, coefficients: &[Complex64], l: Barycentric, frequency: f64, nu: [Complex64; 3]) -> Result<(Phasor, Phasor)> {
+    let omega = crate::excitation::angular(frequency)?;
+    if coefficients.len() != tet.order().functions() {
+        return Err(Error::Internal(format!("{} coefficients for an element of {} functions", coefficients.len(), tet.order().functions())));
+    }
+    let sum = |values: Vec<Vec3>| {
+        values
+            .iter()
+            .zip(coefficients)
+            .fold([Complex64::new(0.0, 0.0); 3], |[a0, a1, a2], (&[v0, v1, v2], c)| [a0 + c * v0, a1 + c * v1, a2 + c * v2])
+    };
+    let e = sum(tet.values(l));
+    let j = Complex64::new(0.0, 1.0 / (omega * VACUUM_PERMEABILITY));
+    let h = diagonal(nu, sum(tet.curl_values(l))).map(|h| j * h);
+    if e.iter().chain(&h).all(|c| c.is_finite()) { Ok((e, h)) } else { Err(Error::Invalid("the fields overflow: the solution is too large".into())) }
+}
+
+/// A point of a closed surface: where (m), the area it stands for (m²) and its outward normal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfacePoint {
+    pub point: Vec3,
+    pub weight: f64,
+    pub normal: Vec3,
+}
+
+/// The most points [`box_surface`] lays out.
+pub const MAX_SURFACE_POINTS: usize = 1 << 22;
+
+/// The surface of the box from `min` to `max` (m), each side cut into `panels` along x, y and z
+/// and each panel integrated by the `points` × `points` Gauss–Legendre rule, so a face's rule is
+/// exact for polynomials of degree 2·points − 1 on each panel; the faces −x, +x, −y, +y, −z, +z
+/// in that order. The finite element field is a piecewise polynomial, smooth only within an
+/// element, so panels about an element wide are what makes the rule converge. Refuses a box that
+/// is not finite or has no volume, no panels or points, and more than [`MAX_SURFACE_POINTS`].
+pub fn box_surface(min: Vec3, max: Vec3, panels: [usize; 3], points: usize) -> Result<Vec<SurfacePoint>> {
+    let ([x0, y0, z0], [x1, y1, z1], [px, py, pz]) = (min, max, panels);
+    if !(min.iter().chain(&max).all(|c| c.is_finite()) && x0 < x1 && y0 < y1 && z0 < z1 && (x1 - x0) * (y1 - y0) * (z1 - z0) > 0.0) {
+        return Err(Error::Invalid(format!("a Huygens box from {min:?} to {max:?} has no volume or is not finite")));
+    }
+    let (px, py, pz, n) = (px as u128, py as u128, pz as u128, points as u128);
+    let total = px.saturating_mul(py).saturating_add(py.saturating_mul(pz)).saturating_add(pz.saturating_mul(px)).saturating_mul(2 * n * n);
+    if !(panels.iter().all(|p| *p > 0) && points > 0 && total <= MAX_SURFACE_POINTS as u128) {
+        return Err(Error::Limit(format!(
+            "a Huygens box of {panels:?} panels of {points}² points: at least one of each, at most {MAX_SURFACE_POINTS} points"
+        )));
+    }
+    let g = fieldcraft_fem::quadrature::legendre(points).map_err(|e| Error::Invalid(e.to_string()))?;
+    // A side's points from `lo` to `hi`: its `count` panels in order, each its Gauss points,
+    // with weights.
+    let line = |lo: f64, hi: f64, count: usize| -> Vec<(f64, f64)> {
+        let h = (hi - lo) / count as f64;
+        (0..count).flat_map(|p| g.iter().map(move |&(t, w)| (lo + h * (p as f64 + 0.5 * (t + 1.0)), 0.5 * h * w))).collect()
+    };
+    let [px, py, pz] = panels;
+    let (lx, ly, lz) = (line(x0, x1, px), line(y0, y1, py), line(z0, z1, pz));
+    // Each face: its two lines and where a pair of their coordinates and its level put a point.
+    type Place = fn(f64, f64, f64) -> Vec3;
+    let faces: [(f64, Vec3, &[(f64, f64)], &[(f64, f64)], Place); 6] = [
+        (x0, [-1.0, 0.0, 0.0], &ly, &lz, |l, a, b| [l, a, b]),
+        (x1, [1.0, 0.0, 0.0], &ly, &lz, |l, a, b| [l, a, b]),
+        (y0, [0.0, -1.0, 0.0], &lz, &lx, |l, a, b| [b, l, a]),
+        (y1, [0.0, 1.0, 0.0], &lz, &lx, |l, a, b| [b, l, a]),
+        (z0, [0.0, 0.0, -1.0], &lx, &ly, |l, a, b| [a, b, l]),
+        (z1, [0.0, 0.0, 1.0], &lx, &ly, |l, a, b| [a, b, l]),
+    ];
+    Ok(faces
+        .iter()
+        .flat_map(|&(level, normal, u, v, place)| {
+            u.iter().flat_map(move |&(a, wa)| v.iter().map(move |&(b, wb)| SurfacePoint { point: place(level, a, b), weight: wa * wb, normal }))
+        })
+        .collect())
+}
+
+/// An edge element of a finite element solution: the element, the solution's entries its
+/// functions take, in their local order (`DofLayout::element_dofs`), and its material's ν.
+#[derive(Debug, Clone)]
+pub struct FieldElement {
+    pub tet: EdgeTet,
+    pub dofs: Vec<usize>,
+    pub nu: [Complex64; 3],
+}
+
+/// The fields of a finite element `solution` (every unknown of the layout, the held ones too) at
+/// each point of `surface`, from the element that held the point before it when it holds this
+/// one too ([`EdgeTet::holds`]), else from the first of `elements` in their order that does: a
+/// surface laid out panel by panel stays in one element for many points. E's tangential part is
+/// continuous across the elements' faces, H's is not, so a surface through the mesh's faces
+/// takes one side's. Each element tried costs one unit of `work` (its bounding box,
+/// `fieldcraft_fem::locate::Bounds`). Refuses a point no element holds, an entry the solution
+/// lacks and work beyond `work`.
+pub fn sample_fields(
+    elements: &[FieldElement],
+    solution: &[Complex64],
+    frequency: f64,
+    surface: &[SurfacePoint],
+    work: usize,
+) -> Result<Vec<Sample>> {
+    let boxes = elements
+        .iter()
+        .map(|el| bounds(ElementKind::Tet4, &el.tet.corners()).map_err(|e| Error::Invalid(e.to_string())))
+        .collect::<Result<Vec<_>>>()?;
+    let mut left = work;
+    let mut last = 0;
+    let mut tries = |point: Vec3, at: usize| -> Result<Option<Barycentric>> {
+        left = left.checked_sub(1).ok_or_else(|| Error::Limit(format!("sampling the surface took more than {work} element tests")))?;
+        let (Some(el), Some(b)) = (elements.get(at), boxes.get(at)) else { return Ok(None) };
+        Ok(if b.contains_near(point) { el.tet.holds(point) } else { None })
+    };
+    surface
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let mut found = tries(s.point, last)?.map(|l| (last, l));
+            for at in 0..elements.len() {
+                if found.is_some() {
+                    break;
+                }
+                found = tries(s.point, at)?.map(|l| (at, l));
+            }
+            let Some((at, l)) = found else {
+                return Err(Error::Invalid(format!("surface point {i} at {:?} is in no element", s.point)));
+            };
+            last = at;
+            let el = elements.get(at).ok_or_else(|| Error::Internal(format!("no element {at}")))?;
+            let x = el
+                .dofs
+                .iter()
+                .map(|d| solution.get(*d).copied().ok_or_else(|| Error::Internal(format!("the solution has no unknown {d}"))))
+                .collect::<Result<Vec<_>>>()?;
+            let (e, h) = edge_fields(&el.tet, &x, l, frequency, el.nu)?;
+            Ok(Sample { point: s.point, weight: s.weight, normal: s.normal, e, h })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fieldcraft_fem::nedelec::Order;
 
     fn c(re: f64, im: f64) -> Complex64 {
         Complex64::new(re, im)
     }
 
-    /// Gauss–Legendre points and weights on [−1, 1], by Newton's method on the three-term
-    /// recurrence of Pₙ (G. H. Golub, J. H. Welsch, "Calculation of Gauss quadrature rules",
-    /// Math. Comp. 23:221–230, 1969, give the same nodes as eigenvalues).
     fn gauss(n: usize) -> Vec<(f64, f64)> {
-        let legendre = |t: f64| {
-            let (mut p0, mut p1) = (1.0, t);
-            for k in 2..=n {
-                let p2 = ((2 * k - 1) as f64 * t * p1 - (k - 1) as f64 * p0) / k as f64;
-                (p0, p1) = (p1, p2);
-            }
-            (p1, n as f64 * (t * p1 - p0) / (t * t - 1.0))
-        };
-        (0..n)
-            .map(|i| {
-                let mut t = (PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
-                for _ in 0..50 {
-                    let (p, dp) = legendre(t);
-                    t -= p / dp;
-                }
-                let (_, dp) = legendre(t);
-                (t, 2.0 / ((1.0 - t * t) * dp * dp))
-            })
-            .collect()
+        fieldcraft_fem::quadrature::legendre(n).unwrap()
     }
 
     /// The exact field of a Hertzian dipole of moment `il` (A·m) along ẑ at `at` (C. A.
@@ -375,5 +500,112 @@ mod tests {
         let empty = Huygens::new(1e9, [0.0; 3], &[]).unwrap();
         assert_eq!(empty.power(), 0.0);
         assert!(empty.directivity(0.3, 0.2).is_err());
+    }
+
+    /// The cube [0, side]³ cut into Kuhn's six tetrahedra about its diagonal 0–7 (node i + 2j + 4k
+    /// at (i, j, k) side), its layout at `order`, and the edge solution of E = a + b × r, which the
+    /// Whitney functions span: each edge's unknown is ∫ E · t along it, E at its midpoint times
+    /// its vector (exact for a linear E), every other unknown 0.
+    fn kuhn_cube(order: Order, side: f64, field: impl Fn(Vec3) -> Phasor) -> (Vec<FieldElement>, Vec<Complex64>) {
+        use fieldcraft_fem::dof::DofLayout;
+        use fieldcraft_fem::nedelec::{EDGES, Role, declare, slots};
+        let xyz = |n: u32| [f64::from(n & 1), f64::from((n >> 1) & 1), f64::from((n >> 2) & 1)].map(|c| c * side);
+        let tets: Vec<[u32; 4]> =
+            [[1, 2, 4], [1, 4, 2], [2, 1, 4], [2, 4, 1], [4, 1, 2], [4, 2, 1]].iter().map(|p| [0, p[0], p[0] + p[1], 7]).collect();
+        let mut builder = DofLayout::builder();
+        for t in &tets {
+            declare(&mut builder, *t, order).unwrap();
+        }
+        let layout = builder.build();
+        let mut solution = vec![c(0.0, 0.0); layout.dofs()];
+        let elements = tets
+            .iter()
+            .map(|t| {
+                let (tet, _) = EdgeTet::of_labels(order, t.map(xyz), *t).unwrap();
+                let dofs = layout.element_dofs(&slots(&layout, *t, order).unwrap(), order.kinds()).unwrap();
+                for (k, d) in dofs.iter().enumerate() {
+                    if let Some(Role::Whitney { edge }) = order.role(k) {
+                        let [i, j] = EDGES[edge];
+                        let (p, q) = (tet.corners()[i], tet.corners()[j]);
+                        let mid = std::array::from_fn(|a| 0.5 * (p[a] + q[a]));
+                        solution[*d] = field(mid).iter().zip(sub(q, p)).map(|(e, t)| e * t).sum();
+                    }
+                }
+                FieldElement { tet, dofs, nu: crate::excitation::VACUUM }
+            })
+            .collect();
+        (elements, solution)
+    }
+
+    #[test]
+    fn fields_sampled_from_an_edge_solution() {
+        let (a, b) = ([c(1.0, 0.5), c(-0.3, 0.0), c(0.2, -0.7)], [c(0.4, 0.1), c(0.0, 0.9), c(-0.6, 0.2)]);
+        let field = |r: Vec3| -> Phasor { std::array::from_fn(|k| a[k] + cross(r, b)[k] * -1.0) };
+        let hz = 1e9;
+        // curl (b × r) = 2b; H = j curl E / (ωμ₀).
+        let h_want: Phasor = b.map(|b| c(0.0, 2.0 / (2.0 * PI * hz * VACUUM_PERMEABILITY)) * b);
+        for order in [Order::One, Order::Two] {
+            let (elements, solution) = kuhn_cube(order, 2.0, field);
+            let surface = box_surface([0.3; 3], [1.7, 1.5, 1.6], [2, 3, 2], 3).unwrap();
+            let samples = sample_fields(&elements, &solution, hz, &surface, usize::MAX).unwrap();
+            assert_eq!(samples.len(), surface.len());
+            // A sum of the element's functions, each a few products of corner coordinates and
+            // gradients of size about 1: the rounding of |a| + |b| |r| a few times per function.
+            let size = a.iter().chain(&b).map(|c| c.norm()).sum::<f64>() * 4.0;
+            let tol = 64.0 * order.functions() as f64 * f64::EPSILON * size;
+            for s in &samples {
+                let want = field(s.point);
+                assert!(s.e.iter().zip(&want).all(|(e, w)| (e - w).norm() < tol), "{order:?} E at {:?}: {:?} vs {want:?}", s.point, s.e);
+                let h_tol = tol * h_want.iter().map(|h| h.norm()).sum::<f64>() / size;
+                assert!(s.h.iter().zip(&h_want).all(|(h, w)| (h - w).norm() < h_tol), "{order:?} H at {:?}", s.point);
+            }
+            // Outside the mesh, and out of work.
+            let outside = [SurfacePoint { point: [2.5, 1.0, 1.0], weight: 1.0, normal: [1.0, 0.0, 0.0] }];
+            assert!(matches!(sample_fields(&elements, &solution, hz, &outside, usize::MAX), Err(Error::Invalid(_))));
+            assert!(matches!(sample_fields(&elements, &solution, hz, &surface, 10), Err(Error::Limit(_))));
+            assert!(sample_fields(&elements, &solution[..1], hz, &surface, usize::MAX).is_err());
+            assert!(sample_fields(&elements, &solution, 0.0, &surface, usize::MAX).is_err());
+        }
+        let (elements, _) = kuhn_cube(Order::One, 1.0, field);
+        assert!(edge_fields(&elements[0].tet, &[c(1.0, 0.0); 5], [0.25; 4], hz, crate::excitation::VACUUM).is_err());
+    }
+
+    #[test]
+    fn a_box_surface_is_closed() {
+        let (min, max) = ([-0.5, 0.2, 1.0], [0.7, 1.0, 1.3]);
+        let s = box_surface(min, max, [3, 2, 1], 4).unwrap();
+        assert_eq!(s.len(), 2 * (3 * 2 + 2 + 3) * 16);
+        let d: Vec3 = std::array::from_fn(|k| max[k] - min[k]);
+        let tol = 16.0 * s.len() as f64 * f64::EPSILON;
+        // Its area, ∮ n dS = 0 and ∮ r · n dS = 3V (the divergence of r), each a sum of
+        // terms of about the area's size.
+        let area: f64 = s.iter().map(|p| p.weight).sum();
+        let want = 2.0 * (d[0] * d[1] + d[1] * d[2] + d[2] * d[0]);
+        assert!((area / want - 1.0).abs() < tol);
+        let flux: Vec3 = std::array::from_fn(|k| s.iter().map(|p| p.weight * p.normal[k]).sum());
+        assert!(flux.iter().all(|f| f.abs() < tol * want));
+        let volume: f64 = s.iter().map(|p| p.weight * dot(p.point, p.normal)).sum();
+        let scale_of: f64 = s.iter().map(|p| p.weight * dot(p.point, p.normal).abs()).sum();
+        assert!((volume - 3.0 * d[0] * d[1] * d[2]).abs() < tol * scale_of);
+        // A plane wave carries as much power in as out.
+        let wave = crate::excitation::PlaneWave::new(1e9, [0.48, 0.6, -0.64], [c(0.6, 0.0), c(0.0, 0.64), c(0.45, 0.6)]).unwrap();
+        let samples: Vec<Sample> = s
+            .iter()
+            .map(|p| Sample { point: p.point, weight: p.weight, normal: p.normal, e: wave.electric(p.point), h: wave.magnetic(p.point) })
+            .collect();
+        let h = Huygens::new(1e9, [0.0; 3], &samples).unwrap();
+        let through: f64 = samples.iter().map(|p| p.weight * 0.5 * p.e.iter().map(|e| e.norm_sqr()).sum::<f64>() / FREE_SPACE_IMPEDANCE).sum();
+        assert!(h.power().abs() < tol * through, "{}", h.power());
+        for (min, max, panels, points) in [
+            ([0.0; 3], [1.0, 1.0, 0.0], [1; 3], 2),
+            ([0.0; 3], [f64::NAN, 1.0, 1.0], [1; 3], 2),
+            ([0.0; 3], [1.0; 3], [0, 1, 1], 2),
+            ([0.0; 3], [1.0; 3], [1; 3], 0),
+            ([0.0; 3], [1.0; 3], [1; 3], 65),
+            ([0.0; 3], [1.0; 3], [usize::MAX, 2, 1], 2),
+            ([0.0; 3], [1.0; 3], [1000; 3], 2),
+        ] {
+            assert!(box_surface(min, max, panels, points).is_err(), "{min:?} {max:?} {panels:?} {points}");
+        }
     }
 }
